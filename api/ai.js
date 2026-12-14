@@ -1,125 +1,136 @@
-import { askClaude, describeError, pickModel } from '../lib/claude.js';
+import { askClaude, describeError } from '../lib/claude.js';
 import { checkPassword, readJson, send } from '../lib/http.js';
 import {
-  TYPES, systemPrompt, generatePrompt, shortenPrompt, expandPrompt, lengthRule, similarPrompt, SIMILAR_SCHEMA,
-  checkSystemPrompt, CHECK_SCHEMA, CHAT_SYSTEM
+  TYPES, systemPrompt, generatePrompt, shortenPrompt, expandPrompt, lengthRule, referenceBlock,
+  checkSystemPrompt, CHECK_SCHEMA, ANALYZE_SYSTEM, analyzePrompt, ANALYZE_SCHEMA
 } from '../lib/prompts.js';
-import { neisBytes, sanitize } from '../public/js/core.js';
+import { neisBytes, sanitize, ruleCheck, AREAS } from '../public/js/core.js';
 
 /**
- * POST /api/ai  { task: 'generate' | 'similar' | 'check' | 'chat', ... }
+ * POST /api/ai  { task: 'generate' | 'check' | 'analyze', ... }
  *
  * 개인정보 원칙
  *  - 이 API에는 학생 이름·번호·학년·반을 받는 필드가 없다.
  *  - 학생 이름은 브라우저에서 이미 "학생"으로 바뀌어 들어온다.
  *  - 서버도 한 번 더 연락처·이메일·주민번호·학년반번호 패턴을 가린다.
- *  - 요청 내용은 로그로 남기지 않는다.
+ *  - 요청 내용은 저장하거나 로그로 남기지 않는다.
  */
 
-const MAX = 6000;
-const clip = (v, n = MAX) => sanitize(String(v ?? '').slice(0, n)).text.trim();
-const clipList = (arr, n = 60, len = 60) => (Array.isArray(arr) ? arr : []).slice(0, n).map((x) => clip(x, len)).filter(Boolean);
+const clip = (v, n = 6000) => sanitize(String(v ?? '').slice(0, n)).text.trim();
 const SCHOOL_LEVELS = ['초등학교', '중학교', '고등학교'];
+const bad = (msg) => Object.assign(new Error(msg), { status: 400 });
 
 function cleanOutput(s) {
   return String(s).replace(/\r?\n+/g, ' ').replace(/^["“'\s]+|["”'\s]+$/g, '').replace(/\s{2,}/g, ' ').trim();
 }
 
+/** 참고자료: 최대 20개, 모두 합쳐 3만 자까지 */
+function cleanRefs(list) {
+  let total = 0;
+  const out = [];
+  for (const r of (Array.isArray(list) ? list : []).slice(0, 20)) {
+    const text = clip(r?.text, 8000);
+    if (!text || total + text.length > 30000) continue;
+    total += text.length;
+    out.push({ kind: ['example', 'guide', 'info'].includes(r.kind) ? r.kind : 'info', title: clip(r.title, 80), text });
+  }
+  return out;
+}
+
+const fixPrompt = (issues) =>
+  `방금 쓴 글에 기재요령 위반 표현이 있다: ${issues.map((i) => `"${i.found}"(${i.type})`).join(', ')}. ` +
+  '이 내용은 생기부에 쓸 수 없으니 해당 사실을 빼거나, 기재 가능한 관찰 내용(과정, 태도, 역량)으로만 바꿔 다시 쓴다. 분량은 비슷하게 유지한다. 고쳐 쓴 본문만 출력한다.';
+
 async function generate(b) {
-  const target = Math.min(Math.max(parseInt(b.targetBytes, 10) || 1500, 100), 4000);
+  const type = TYPES[b.type] ? b.type : 'behavior';
+  const max = AREAS[type]?.bytes || 4000;
+  const target = Math.min(Math.max(parseInt(b.targetBytes, 10) || max, 100), 4000);
   const f = {
-    type: TYPES[b.type] ? b.type : 'behavior',
+    type,
     targetBytes: target,
     subject: clip(b.subject, 100),
     standard: clip(b.standard, 2000),
-    level: ['상', '중', '하'].includes(b.level) ? b.level : '',
-    career: clip(b.career, 200),
-    activity: clip(b.activity, 300),
-    role: clip(b.role, 200),
-    good: clipList(b.good),
-    improve: clipList(b.improve),
-    strengths: clip(b.strengths, 500),
-    weaknesses: clip(b.weaknesses, 500),
-    notes: clip(b.notes),
-    request: clip(b.request, 500),
-    styles: clipList(b.styles, 3, 1500)
+    level: ['상', '중', '하', 'A', 'B', 'C', 'D', 'E'].includes(b.level) ? b.level : '',
+    materials: (Array.isArray(b.materials) ? b.materials : []).slice(0, 12)
+      .map((m) => ({ label: clip(m?.label, 40) || '기록', text: clip(m?.text, 3000) })).filter((m) => m.text),
+    works: (Array.isArray(b.works) ? b.works : []).slice(0, 5).map((w) => clip(w, 2500)).filter(Boolean),
+    instructions: clip(b.instructions, 2000)
   };
-  if (!f.notes && !f.good.length && !f.improve.length && !f.standard && !f.strengths) {
-    const e = new Error('키워드나 관찰·활동 기록을 하나 이상 입력해 주세요.');
-    e.status = 400;
-    throw e;
-  }
+  if (!f.materials.length && !f.works.length) throw bad('재료 칸이나 작품 요약이 비어 있습니다.');
   const system = systemPrompt(b.schoolLevel);
+  const references = referenceBlock(cleanRefs(b.references));
   const user = generatePrompt(f);
   const fast = !!b.fast;
   const { min } = lengthRule(target);
+  const ask = (messages, effort) => askClaude({ system, references, messages, fast, effort });
 
-  // 대화를 이어 가며 분량을 맞춘다: 짧으면 재료 안에서 보강, 길면 줄이기. 최대 2번 고쳐 쓴다.
   const messages = [{ role: 'user', content: user }];
-  let { text, model } = await askClaude({ system, messages, fast });
+  let { text, model } = await ask(messages);
   text = cleanOutput(text);
-  let bytes = neisBytes(text);
   const passes = [];
+
+  // 1) 기재요령 위반(글자수 제외)이 있으면 한 번 고쳐 쓴다.
+  const violations = ruleCheck(text).filter((i) => i.severity === '위반');
+  if (violations.length) {
+    messages.push({ role: 'assistant', content: text }, { role: 'user', content: fixPrompt(violations) });
+    text = cleanOutput((await ask(messages, 'low')).text);
+    passes.push('fix');
+  }
+
+  // 2) 분량: 짧으면 재료 안에서 보강, 길면 줄이기. 최대 2번.
+  let bytes = neisBytes(text);
   for (let i = 0; i < 2 && (bytes < min || bytes > target); i++) {
     const action = bytes > target ? 'shorten' : 'expand';
     messages.push({ role: 'assistant', content: text });
     messages.push({ role: 'user', content: action === 'shorten' ? shortenPrompt(bytes, target) : expandPrompt(bytes, target) });
-    const r = await askClaude({ system, messages, fast, effort: 'low' });
-    const next = cleanOutput(r.text);
+    const next = cleanOutput((await ask(messages, 'low')).text);
     const nb = neisBytes(next);
     passes.push(action);
-    // 보강하다 한도를 넘었으면 다음 차례에 줄이고, 그래도 넘으면 마지막 한도 안 결과를 쓴다.
     if (nb > target && bytes <= target && i === 1) break;
     text = next; bytes = nb;
   }
   return { text, bytes, target, min, overLimit: bytes > target, short: bytes < min, adjusted: passes, model, sent: user };
 }
 
-async function similar(b) {
-  const text = clip(b.text, 3000);
-  if (!text) { const e = new Error('바꿔 쓸 문장을 입력해 주세요.'); e.status = 400; throw e; }
-  const count = Math.min(Math.max(parseInt(b.count, 10) || 3, 1), 5);
-  const user = similarPrompt({ text, count, request: clip(b.request, 300) });
-  const { json, model } = await askClaude({
-    system: systemPrompt(b.schoolLevel), messages: [{ role: 'user', content: user }], fast: !!b.fast, schema: SIMILAR_SCHEMA
-  });
-  const variants = (json.variants || []).map(cleanOutput).filter(Boolean)
-    .map((t) => ({ text: t, bytes: neisBytes(t) }));
-  return { variants, model, sent: user };
-}
-
 async function check(b) {
   const text = clip(b.text, 5000);
-  if (!text) { const e = new Error('검사할 문장을 입력해 주세요.'); e.status = 400; throw e; }
+  if (!text) throw bad('검사할 문장을 입력해 주세요.');
+  const materials = clip(b.materials, 8000);
   const meta = {
     schoolLevel: SCHOOL_LEVELS.includes(b.schoolLevel) ? b.schoolLevel : '고등학교',
     grade: /^[1-6]$/.test(String(b.grade)) ? String(b.grade) : '',
-    year: /^20\d\d$/.test(String(b.year)) ? String(b.year) : '',
-    area: clip(b.area, 40)
+    area: AREAS[b.area]?.label || clip(b.area, 40),
+    hasMaterials: !!materials
   };
-  const user = `[검사할 문장]\n${text}`;
+  const user = (materials ? `[작성 재료]\n${materials}\n\n` : '') + `[검사할 문장]\n${text}`;
   const { json, model } = await askClaude({
     system: checkSystemPrompt(meta), messages: [{ role: 'user', content: user }], fast: !!b.fast, schema: CHECK_SCHEMA
   });
-  const issues = (json.issues || []).filter((i) => i && i.found);
-  const revised = cleanOutput(json.revised || '');
-  return { issues, revised, revisedBytes: neisBytes(revised), summary: String(json.summary || ''), model };
+  // 원문에 실제로 없는 구간을 짚은 지적은 버린다. (비현실적인 지적 줄이기)
+  const issues = (json.issues || []).filter((i) => i && i.found && text.includes(i.found))
+    .map((i) => ({ ...i, severity: i.severity === '위반' ? '위반' : '확인 권장', source: 'AI' }));
+  return { issues, summary: String(json.summary || ''), model };
 }
 
-async function chat(b) {
-  const history = (Array.isArray(b.messages) ? b.messages : []).slice(-20)
-    .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
-    .map((m) => ({ role: m.role, content: clip(m.content, 8000) }))
-    .filter((m) => m.content);
-  if (!history.length || history[history.length - 1].role !== 'user') {
-    const e = new Error('메시지를 입력해 주세요.'); e.status = 400; throw e;
-  }
-  while (history.length && history[0].role !== 'user') history.shift();
-  const { text, model } = await askClaude({ system: CHAT_SYSTEM, messages: history, fast: !!b.fast });
-  return { text, model };
+const IMG_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+
+async function analyze(b) {
+  const text = clip(b.text, 30000);
+  const images = (Array.isArray(b.images) ? b.images : []).slice(0, 4)
+    .filter((im) => im && IMG_TYPES.includes(im.mediaType) && typeof im.data === 'string' && im.data.length < 2_000_000 && /^[A-Za-z0-9+/=]+$/.test(im.data));
+  if (!text && !images.length) throw bad('분석할 작품 내용이 없습니다.');
+  const f = { taskInfo: clip(b.taskInfo, 2000), area: AREAS[b.area]?.label || '', text };
+  const content = [
+    ...images.map((im) => ({ type: 'image', source: { type: 'base64', media_type: im.mediaType, data: im.data } })),
+    { type: 'text', text: analyzePrompt(f) }
+  ];
+  const { json, model } = await askClaude({
+    system: ANALYZE_SYSTEM, messages: [{ role: 'user', content }], fast: !!b.fast, schema: ANALYZE_SCHEMA
+  });
+  return { card: json, model };
 }
 
-const TASKS = { generate, similar, check, chat };
+const TASKS = { generate, check, analyze };
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return send(res, 405, { error: 'POST만 지원합니다.' });
@@ -135,4 +146,3 @@ export default async function handler(req, res) {
     return send(res, status, { error: message });
   }
 }
-
